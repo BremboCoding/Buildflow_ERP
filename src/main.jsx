@@ -5,8 +5,11 @@ import {
   Wind, ClipboardCheck, AlertTriangle, ClipboardList, Wrench, BarChart3,
   Folder, Search, Bell, ChevronDown, ChevronLeft, Plus, Printer, CalendarDays,
   ArrowUpRight, ArrowDownRight, Clock3, CheckCircle2, CircleAlert, Menu,
-  Settings, Users, Package, Wallet, X, Filter, MoreHorizontal, HardHat, Pencil, Trash2
+  Settings, Users, Package, Wallet, X, Filter, MoreHorizontal, HardHat, Pencil, Trash2, Milestone
 } from 'lucide-react';
+import ConstructionMilestone from './ConstructionMilestone.jsx';
+import FinancialManagement from './FinancialManagement.jsx';
+import LoginScreen from './LoginScreen.jsx';
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid,
   BarChart, Bar, PieChart, Pie, Cell, Legend
@@ -15,10 +18,11 @@ import './styles.css';
 
 const menuGroups = [
   { label: 'ภาพรวม', items: [{ name: 'Dashboard', icon: LayoutDashboard }] },
-  { label: 'โครงการ', items: [{ name: 'โครงการทั้งหมด', icon: Building2 }, { name: 'แบบบ้าน', icon: House }] },
+  { label: 'โครงการ', items: [{ name: 'โครงการทั้งหมด', icon: Building2 }, { name: 'Construction Milestone', icon: Milestone }, { name: 'แบบบ้าน', icon: House }] },
   { label: 'ออกแบบ', items: [{ name: 'Structure 3D', icon: Box }, { name: 'Blueprint', icon: FileText }, { name: 'CAD Viewer', icon: Monitor }] },
   { label: 'งานระบบ & อุปกรณ์', items: [{ name: 'ไฟฟ้า', icon: Zap }, { name: 'ประปา & สุขภัณฑ์', icon: Droplets }, { name: 'ปรับอากาศ', icon: Wind }, { name: 'อุปกรณ์อาคาร', icon: Settings }] },
   { label: 'งานปฏิบัติการ', items: [{ name: 'การตรวจสอบ', icon: ClipboardCheck }, { name: 'บิลเบิกจ่าย', icon: Wallet }, { name: 'ใบสั่งงาน', icon: ClipboardList }, { name: 'บำรุงรักษา', icon: Wrench }] },
+  { label: 'การเงิน', items: [{ name: 'การเงิน', icon: Wallet }] },
   { label: 'ข้อมูล', items: [{ name: 'รายงาน', icon: BarChart3 }, { name: 'เอกสาร', icon: Folder }] }
 ];
 
@@ -135,6 +139,11 @@ const trend = [];
 const statusData = [];
 function App() {
   const [active, setActive] = useState('Dashboard');
+  const [authStatus, setAuthStatus] = useState('checking');
+  const [connectionError, setConnectionError] = useState('');
+  const [billSyncStatus, setBillSyncStatus] = useState('pending');
+  const [billSyncError, setBillSyncError] = useState('');
+  const [billSyncRetry, setBillSyncRetry] = useState(0);
   const [query, setQuery] = useState('');
   const [showNotifications, setShowNotifications] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
@@ -151,6 +160,27 @@ function App() {
   const [toast, setToast] = useState('');
   const [budgetDraft, setBudgetDraft] = useState('');
   const [disbursedDraft, setDisbursedDraft] = useState('');
+  useEffect(() => {
+    fetch('/api/auth/session')
+      .then(async response => {
+        if (response.status === 401) {
+          setAuthStatus('unauthenticated');
+          return;
+        }
+        if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+          throw new Error('ไม่พบ Backend API กรุณาตั้งค่า .env และเริ่มระบบด้วย npm run dev');
+        }
+        const session = await response.json();
+        if (session.authenticated !== true) {
+          throw new Error('Backend ส่งสถานะการเข้าสู่ระบบไม่ถูกต้อง');
+        }
+        setAuthStatus('authenticated');
+      })
+      .catch(error => {
+        setConnectionError(error instanceof Error ? error.message : 'เชื่อมต่อ Backend ไม่สำเร็จ');
+        setAuthStatus('unauthenticated');
+      });
+  }, []);
   const filteredProjects = useMemo(() => projects.filter(p => `${p.name} ${p.id} ${p.client}`.toLowerCase().includes(query.toLowerCase())), [projects, query]);
 
   useEffect(() => {
@@ -239,6 +269,61 @@ function App() {
     }), [disbursements, projects]);
 
   const notify = (msg) => { setToast(msg); window.setTimeout(() => setToast(''), 2600); };
+  useEffect(() => {
+    if (authStatus !== 'authenticated') {
+      setBillSyncStatus('pending');
+      return undefined;
+    }
+    let cancelled = false;
+    setBillSyncStatus('syncing');
+    setBillSyncError('');
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch('/api/disbursements/sync', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(disbursements)
+        });
+        if (response.status === 401) {
+          setAuthStatus('unauthenticated');
+          return;
+        }
+        if (!response.ok) {
+          if (!response.headers.get('content-type')?.includes('application/json')) {
+            throw new Error('Backend API ไม่พร้อม กรุณาเริ่มระบบด้วย npm run dev');
+          }
+          const result = await response.json();
+          throw new Error(result.error || 'ซิงก์บิลเบิกจ่ายไม่สำเร็จ');
+        }
+        if (!response.headers.get('content-type')?.includes('application/json')) {
+          throw new Error('ไม่ได้รับข้อมูลจาก Backend API กรุณาเริ่มระบบด้วย npm run dev');
+        }
+        const savedDisbursements = await response.json();
+        if (!cancelled && JSON.stringify(savedDisbursements) !== JSON.stringify(disbursements)) {
+          setDisbursements(savedDisbursements);
+        }
+        if (!cancelled) setBillSyncStatus('ready');
+      } catch (error) {
+        if (!cancelled) {
+          setBillSyncError(error instanceof Error ? error.message : 'ซิงก์บิลเบิกจ่ายไม่สำเร็จ');
+          setBillSyncStatus('error');
+        }
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [authStatus, disbursements, billSyncRetry]);
+  const logout = async () => {
+    try {
+      const response = await fetch('/api/auth/logout', { method: 'POST' });
+      if (!response.ok) throw new Error('ออกจากระบบไม่สำเร็จ');
+      setAuthStatus('unauthenticated');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'ออกจากระบบไม่สำเร็จ');
+    }
+  };
   const openCreate = () => {
     setEditingProject(null);
     setBudgetDraft('');
@@ -345,6 +430,11 @@ function App() {
     const progress = Number(form.get('progress'));
     const status = form.get('status');
     const date = form.get('date') || '';
+    const startDate = form.get('startDate') || '';
+    if (startDate && date && date < startDate) {
+      notify('วันคาดว่าจะเสร็จต้องไม่อยู่ก่อนวันเริ่มโครงการ');
+      return;
+    }
     const contractAmount = contractValue(value);
     const budgetInput = form.get('budget');
     const budgetAmount = budgetInput?.trim() ? parseAmount(budgetInput) : contractAmount;
@@ -361,6 +451,8 @@ function App() {
         disbursedAmount: controlledDisbursement,
         remainingBudget: controlledBudget - controlledDisbursement,
         progress, status,
+        startDate,
+        expectedCompletionDate: date,
         date: date ? new Intl.DateTimeFormat('th-TH', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(`${date}T00:00:00`)) : p.date
       } : p));
       notify('แก้ไขโครงการเรียบร้อย');
@@ -374,6 +466,8 @@ function App() {
         budgetAmount: controlledBudget,
         disbursedAmount: controlledDisbursement,
         remainingBudget: controlledBudget - controlledDisbursement,
+        startDate,
+        expectedCompletionDate: date,
         date: date ? new Intl.DateTimeFormat('th-TH', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(`${date}T00:00:00`)) : '-'
       }]);
       notify('เพิ่มโครงการเรียบร้อย');
@@ -382,6 +476,9 @@ function App() {
   };
   const pageTitle = active === 'Dashboard' ? 'Dashboard' : active;
   const isDashboard = active === 'Dashboard';
+
+  if (authStatus === 'checking') return <div className="login-page"><p>กำลังตรวจสอบการเข้าสู่ระบบ...</p></div>;
+  if (authStatus !== 'authenticated') return <LoginScreen onLogin={() => { setConnectionError(''); setAuthStatus('authenticated'); }} connectionError={connectionError}/>;
 
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
@@ -414,7 +511,7 @@ function App() {
           </div>
           <div className="popover-wrap">
             <button className="profile-btn" onClick={() => {setShowProfile(!showProfile);setShowNotifications(false)}}><div className="avatar small">ก</div><span>ผู้ดูแลระบบ</span><ChevronDown size={14}/></button>
-            {showProfile && <div className="popover profile-pop"><strong>ผู้ดูแลระบบ</strong><small>admin@homecraft.co.th</small><button onClick={() => notify('เปิดหน้าตั้งค่าบัญชี')}>ตั้งค่าบัญชี</button><button onClick={() => notify('ออกจากระบบ (ตัวอย่าง)')}>ออกจากระบบ</button></div>}
+            {showProfile && <div className="popover profile-pop"><strong>ผู้ดูแลระบบ</strong><small>admin@homecraft.co.th</small><button onClick={() => notify('เปิดหน้าตั้งค่าบัญชี')}>ตั้งค่าบัญชี</button><button onClick={logout}>ออกจากระบบ</button></div>}
           </div>
         </div>
       </header>
@@ -508,7 +605,15 @@ function App() {
               </div>
             </div>
           </section>
-        </> : <section className="panel module-panel">
+        </> : active === 'Construction Milestone' ? <ConstructionMilestone
+          projects={projects}
+          onEditProject={openEdit}
+        /> : active === 'การเงิน' ? <FinancialManagement
+          notify={notify}
+          billSyncStatus={billSyncStatus}
+          billSyncError={billSyncError}
+          onRetryBillSync={() => setBillSyncRetry(value => value + 1)}
+        /> : <section className="panel module-panel">
           <div className="module-toolbar"><div><h2>{active}</h2><p>จัดการข้อมูลและติดตามการดำเนินงานในระบบ ERP</p></div><div className="module-actions"><button className="btn btn-light" onClick={()=>notify('เปิดตัวกรองข้อมูล')}><Filter size={15}/> ตัวกรอง</button><button className="btn btn-primary" disabled={active === 'บิลเบิกจ่าย' && projects.length === 0} onClick={active === 'บิลเบิกจ่าย' ? openDisbursementCreate : openCreate}><Plus size={16}/> {active === 'บิลเบิกจ่าย' ? 'เพิ่มบิลเบิกจ่าย' : 'เพิ่มรายการ'}</button></div></div>
           {active === 'บิลเบิกจ่าย'
             ? projects.length
@@ -526,7 +631,7 @@ function App() {
       <div className="form-row"><label>ความคืบหน้า (%)<input name="progress" type="number" min="0" max="100" defaultValue={editingProject?.progress ?? 0}/></label><label>สถานะ<select name="status" defaultValue={editingProject?.status || 'วางแผน'}><option>วางแผน</option><option>กำลังก่อสร้าง</option><option>รอตรวจรับ</option><option>ส่งมอบแล้ว</option></select></label></div>
       <div className="form-row"><label>งบประมาณโครงการ<input name="budget" type="number" min="0" step="0.01" value={budgetDraft} onChange={event => setBudgetDraft(event.target.value)} placeholder="เช่น 5000000"/></label><label>ยอดเบิกจ่ายแล้ว<input name="disbursed" type="number" min="0" step="0.01" value={disbursedDraft} onChange={event => setDisbursedDraft(event.target.value)} placeholder="เช่น 1500000"/></label></div>
       <div className="budget-preview"><span>งบคงเหลือ</span><strong>฿{formatMoney(Math.max(parseAmount(budgetDraft), 0) - Math.min(Math.max(parseAmount(disbursedDraft), 0), Math.max(parseAmount(budgetDraft), 0)))}</strong></div>
-      <div className="form-row"><label>กำหนดส่งมอบ<input name="date" type="date"/></label></div>
+      <div className="form-row"><label>วันเริ่มโครงการ<input name="startDate" type="date" defaultValue={editingProject?.startDate || ''}/></label><label>วันคาดว่าจะเสร็จ<input name="date" type="date" defaultValue={editingProject?.expectedCompletionDate || ''}/></label></div>
       <div className="modal-actions"><button type="button" className="btn btn-light" onClick={closeProjectModal}>ยกเลิก</button><button type="submit" className="btn btn-primary">{editingProject ? <Pencil size={16}/> : <Plus size={16}/>} {editingProject ? 'บันทึกการแก้ไข' : 'บันทึกโครงการ'}</button></div>
     </form></div></div>}
     {showDisbursementCreate && <div className="modal-backdrop" onClick={closeDisbursementModal}><div className="modal" onClick={event => event.stopPropagation()}><div className="modal-head"><div><h2>{editingDisbursement ? 'แก้ไขบิลเบิกจ่าย' : 'เพิ่มบิลเบิกจ่าย'}</h2><p>บันทึกยอดเบิกจ่ายและอัปเดตงบโครงการ</p></div><button className="icon-btn" onClick={closeDisbursementModal} aria-label="ปิด"><X size={19}/></button></div><form onSubmit={saveDisbursement}>
