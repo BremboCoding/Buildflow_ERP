@@ -18,7 +18,7 @@ async function readError(response) {
   return body.error || 'ไม่สามารถเชื่อมต่อระบบการเงินได้';
 }
 
-export default function FinancialManagement({ notify, billSyncStatus, billSyncError, onRetryBillSync, projects = [] }) {
+export default function FinancialManagement({ notify, billSyncStatus, billSyncError, onRetryBillSync, projects = [], onApprovedDisbursement }) {
   const fileInput = useRef(null);
   const slipInput = useRef(null);
   const [slipRows, setSlipRows] = useState([]);
@@ -132,10 +132,11 @@ export default function FinancialManagement({ notify, billSyncStatus, billSyncEr
       const response = await fetch(`/api/ai-finance/slips/${encodeURIComponent(row.id)}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, ...draft })
+        body: JSON.stringify({ action, ...draft, projectName: projects.find(project => project.id === draft.projectId)?.name || '' })
       });
       if (!response.ok) throw new Error(await readError(response));
       const result = await response.json();
+      if (action === 'approve' && result.disbursement) onApprovedDisbursement?.(result.disbursement);
       setSlipRows(current => current.map(item => item.id === row.id
         ? { ...item, status: result.status, extractedData: result.extractedData || item.extractedData, projectId: result.projectId ?? item.projectId }
         : item));
