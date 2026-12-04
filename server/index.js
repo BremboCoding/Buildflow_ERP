@@ -408,6 +408,12 @@ app.post('/api/ai-finance/slips/:id/review', requireSession, (request, response)
     response.status(400).json({ error: 'กรุณาตรวจสอบวันที่ จำนวนเงิน Note และหมวดหมู่ให้ถูกต้อง' });
     return;
   }
+  const selectedProjectId = typeof projectId === 'string' && projectId.length <= 100 ? projectId : '';
+  const projectName = String(request.body?.projectName || '').trim().slice(0, 240);
+  if (!selectedProjectId || !projectName) {
+    response.status(400).json({ error: 'กรุณาเลือกโครงการก่อนยืนยัน' });
+    return;
+  }
   const finalExtraction = {
     ...parsed,
     amount: finalAmount,
@@ -416,22 +422,47 @@ app.post('/api/ai-finance/slips/:id/review', requireSession, (request, response)
     note: finalNote,
     recipient: String(recipient || '').slice(0, 240)
   };
-  const update = database.prepare(`
-    UPDATE ai_finance_slips
-    SET status = 'approved', project_id = @projectId, extracted_data = @extractedData,
-        reviewed_at = @reviewedAt, reviewed_by = 'admin'
-    WHERE id = @id AND status = 'pending_review'
-  `).run({
-    id: row.id,
-    projectId: typeof projectId === 'string' && projectId.length <= 100 ? projectId : null,
-    extractedData: JSON.stringify(finalExtraction),
-    reviewedAt
+  const disbursementId = `AI-${row.id}`;
+  const slipDataUrl = `data:${row.mime_type};base64,${row.image.toString('base64')}`;
+  const approveTransaction = database.transaction(() => {
+    const update = database.prepare(`
+      UPDATE ai_finance_slips
+      SET status = 'approved', project_id = @projectId, extracted_data = @extractedData,
+          reviewed_at = @reviewedAt, reviewed_by = 'admin'
+      WHERE id = @id AND status = 'pending_review'
+    `).run({
+      id: row.id,
+      projectId: selectedProjectId,
+      extractedData: JSON.stringify(finalExtraction),
+      reviewedAt
+    });
+    if (!update.changes) return false;
+    database.prepare(`
+      INSERT INTO disbursements (id, project_id, project_name, amount, reference, date, slip_data_url, updated_at)
+      VALUES (@id, @projectId, @projectName, @amount, @reference, @date, @slipDataUrl, @updatedAt)
+    `).run({
+      id: disbursementId,
+      projectId: selectedProjectId,
+      projectName,
+      amount: finalAmount,
+      reference: finalNote.slice(0, 240),
+      date: finalDate,
+      slipDataUrl,
+      updatedAt: reviewedAt
+    });
+    return true;
   });
-  if (!update.changes) {
+  if (!approveTransaction()) {
     response.status(409).json({ error: 'รายการนี้ถูกตรวจสอบไปแล้ว' });
     return;
   }
-  response.json({ id: row.id, status: 'approved', extractedData: finalExtraction, projectId: typeof projectId === 'string' ? projectId : null });
+  response.json({
+    id: row.id, status: 'approved', extractedData: finalExtraction, projectId: selectedProjectId,
+    disbursement: {
+      id: disbursementId, projectId: selectedProjectId, projectName, amount: finalAmount,
+      reference: finalNote.slice(0, 240), date: finalDate, slipDataUrl
+    }
+  });
 });
 
 app.get('/api/statements', requireSession, (_request, response) => {
