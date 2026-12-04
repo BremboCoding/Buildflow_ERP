@@ -613,6 +613,7 @@ function App() {
           billSyncStatus={billSyncStatus}
           billSyncError={billSyncError}
           onRetryBillSync={() => setBillSyncRetry(value => value + 1)}
+          projects={projects}
         /> : <section className="panel module-panel">
           <div className="module-toolbar"><div><h2>{active}</h2><p>จัดการข้อมูลและติดตามการดำเนินงานในระบบ ERP</p></div><div className="module-actions"><button className="btn btn-light" onClick={()=>notify('เปิดตัวกรองข้อมูล')}><Filter size={15}/> ตัวกรอง</button><button className="btn btn-primary" disabled={active === 'บิลเบิกจ่าย' && projects.length === 0} onClick={active === 'บิลเบิกจ่าย' ? openDisbursementCreate : openCreate}><Plus size={16}/> {active === 'บิลเบิกจ่าย' ? 'เพิ่มบิลเบิกจ่าย' : 'เพิ่มรายการ'}</button></div></div>
           {active === 'บิลเบิกจ่าย'
