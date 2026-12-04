@@ -13,6 +13,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { createWorker } from 'tesseract.js';
 import { matchStatementTransactions, parseStatementTransactions } from './statement-parser.js';
 import { reconstructPdfText } from './pdf-text.js';
+import { extractSlipWithOpenAI } from './ai-finance.js';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(directory, '..');
@@ -55,7 +56,21 @@ database.exec(`
     file_size INTEGER NOT NULL,
     pdf BLOB NOT NULL,
     transactions TEXT NOT NULL
-  )
+  );
+  CREATE TABLE IF NOT EXISTS ai_finance_slips (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    image BLOB NOT NULL,
+    extracted_data TEXT NOT NULL,
+    project_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending_review', 'approved', 'rejected')),
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT,
+    reviewed_by TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_finance_slips_status ON ai_finance_slips(status, created_at);
 `);
 
 const app = express();
@@ -258,6 +273,196 @@ app.put('/api/disbursements/sync', requireSession, (request, response) => {
   } catch (error) {
     response.status(400).json({ error: error instanceof Error ? error.message : 'บันทึกบิลเบิกจ่ายไม่สำเร็จ' });
   }
+});
+
+const slipUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 }
+});
+const slipUploadRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+function readAiFinanceSlips() {
+  return database.prepare(`
+    SELECT id, filename, mime_type AS mimeType, file_size AS fileSize,
+           extracted_data AS extractedData, project_id AS projectId,
+           status, created_at AS createdAt, reviewed_at AS reviewedAt
+    FROM ai_finance_slips ORDER BY created_at DESC
+  `).all().map(row => ({ ...row, extractedData: JSON.parse(row.extractedData) }));
+}
+
+app.get('/api/ai-finance/slips', requireSession, (_request, response) => {
+  response.json(readAiFinanceSlips());
+});
+
+app.post('/api/ai-finance/slips', requireSession, slipUploadRateLimit, slipUpload.single('slip'), async (request, response, next) => {
+  try {
+    const file = request.file;
+    if (!file) {
+      response.status(400).json({ error: 'กรุณาเลือกรูป Slip ก่อน' });
+      return;
+    }
+    const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+    if (!allowedTypes.has(file.mimetype) || !file.buffer.length) {
+      response.status(415).json({ error: 'รองรับรูป Slip เฉพาะ JPG, PNG และ WebP' });
+      return;
+    }
+
+    let projects = [];
+    try {
+      projects = JSON.parse(String(request.body?.projects || '[]'));
+      if (!Array.isArray(projects)) projects = [];
+    } catch {
+      projects = [];
+    }
+    const extracted = await extractSlipWithOpenAI(file.buffer, file.mimetype, projects);
+    const project = projects.find(item =>
+      item && (item.id === extracted.project_hint || item.name?.toLowerCase() === extracted.project_hint?.toLowerCase())
+    );
+    const id = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    database.prepare(`
+      INSERT INTO ai_finance_slips
+      (id, filename, mime_type, file_size, image, extracted_data, project_id, status, created_at)
+      VALUES (@id, @filename, @mimeType, @fileSize, @image, @extractedData, @projectId, 'pending_review', @createdAt)
+    `).run({
+      id,
+      filename: path.basename(file.originalname).slice(0, 180),
+      mimeType: file.mimetype,
+      fileSize: file.size,
+      image: file.buffer,
+      extractedData: JSON.stringify(extracted),
+      projectId: project?.id || null,
+      createdAt
+    });
+    response.status(201).json({
+      id,
+      filename: path.basename(file.originalname).slice(0, 180),
+      extractedData: extracted,
+      projectId: project?.id || null,
+      status: 'pending_review',
+      createdAt
+    });
+  } catch (error) {
+    if (error && Number.isInteger(error.status)) {
+      response.status(error.status).json({ error: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.get('/api/ai-finance/slips/:id/image', requireSession, (request, response) => {
+  const row = database.prepare('SELECT mime_type, image FROM ai_finance_slips WHERE id = ?').get(request.params.id);
+  if (!row) {
+    response.status(404).json({ error: 'ไม่พบรูป Slip' });
+    return;
+  }
+  response.set({
+    'Content-Type': row.mime_type,
+    'Content-Disposition': 'inline',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, no-store'
+  });
+  response.send(row.image);
+});
+
+app.post('/api/ai-finance/slips/:id/review', requireSession, (request, response) => {
+  const { action, projectId, category, note, amount, transactionDate, recipient } = request.body || {};
+  if (!['approve', 'reject'].includes(action)) {
+    response.status(400).json({ error: 'คำสั่งตรวจสอบไม่ถูกต้อง' });
+    return;
+  }
+  const row = database.prepare('SELECT * FROM ai_finance_slips WHERE id = ?').get(request.params.id);
+  if (!row) {
+    response.status(404).json({ error: 'ไม่พบรายการ Slip' });
+    return;
+  }
+  if (row.status !== 'pending_review') {
+    response.status(409).json({ error: 'รายการนี้ผ่านการตรวจสอบไปแล้ว' });
+    return;
+  }
+  const reviewedAt = new Date().toISOString();
+  if (action === 'reject') {
+    database.prepare(`
+      UPDATE ai_finance_slips SET status = 'rejected', reviewed_at = @reviewedAt, reviewed_by = 'admin'
+      WHERE id = @id AND status = 'pending_review'
+    `).run({ id: row.id, reviewedAt });
+    response.json({ id: row.id, status: 'rejected' });
+    return;
+  }
+
+  const parsed = JSON.parse(row.extracted_data);
+  const finalAmount = Number(amount);
+  const finalDate = String(transactionDate || '');
+  const finalCategory = String(category || '');
+  const finalNote = String(note || '').trim();
+  if (!Number.isFinite(finalAmount) || finalAmount <= 0 ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(finalDate) ||
+      !['Material', 'Labor', 'Equipment', 'Transportation', 'Subcontractor', 'Utilities', 'Other'].includes(finalCategory) ||
+      !finalNote || finalNote.length > 500) {
+    response.status(400).json({ error: 'กรุณาตรวจสอบวันที่ จำนวนเงิน Note และหมวดหมู่ให้ถูกต้อง' });
+    return;
+  }
+  const selectedProjectId = typeof projectId === 'string' && projectId.length <= 100 ? projectId : '';
+  const projectName = String(request.body?.projectName || '').trim().slice(0, 240);
+  if (!selectedProjectId || !projectName) {
+    response.status(400).json({ error: 'กรุณาเลือกโครงการก่อนยืนยัน' });
+    return;
+  }
+  const finalExtraction = {
+    ...parsed,
+    amount: finalAmount,
+    transaction_date: finalDate,
+    category: finalCategory,
+    note: finalNote,
+    recipient: String(recipient || '').slice(0, 240)
+  };
+  const disbursementId = `AI-${row.id}`;
+  const slipDataUrl = `data:${row.mime_type};base64,${row.image.toString('base64')}`;
+  const approveTransaction = database.transaction(() => {
+    const update = database.prepare(`
+      UPDATE ai_finance_slips
+      SET status = 'approved', project_id = @projectId, extracted_data = @extractedData,
+          reviewed_at = @reviewedAt, reviewed_by = 'admin'
+      WHERE id = @id AND status = 'pending_review'
+    `).run({
+      id: row.id,
+      projectId: selectedProjectId,
+      extractedData: JSON.stringify(finalExtraction),
+      reviewedAt
+    });
+    if (!update.changes) return false;
+    database.prepare(`
+      INSERT INTO disbursements (id, project_id, project_name, amount, reference, date, slip_data_url, updated_at)
+      VALUES (@id, @projectId, @projectName, @amount, @reference, @date, @slipDataUrl, @updatedAt)
+    `).run({
+      id: disbursementId,
+      projectId: selectedProjectId,
+      projectName,
+      amount: finalAmount,
+      reference: finalNote.slice(0, 240),
+      date: finalDate,
+      slipDataUrl,
+      updatedAt: reviewedAt
+    });
+    return true;
+  });
+  if (!approveTransaction()) {
+    response.status(409).json({ error: 'รายการนี้ถูกตรวจสอบไปแล้ว' });
+    return;
+  }
+  response.json({
+    id: row.id, status: 'approved', extractedData: finalExtraction, projectId: selectedProjectId,
+    disbursement: {
+      id: disbursementId, projectId: selectedProjectId, projectName, amount: finalAmount,
+      reference: finalNote.slice(0, 240), date: finalDate, slipDataUrl
+    }
+  });
 });
 
 app.get('/api/statements', requireSession, (_request, response) => {
