@@ -30,8 +30,9 @@ export function parseStatementTransactions(text) {
   const transactions = [];
   const seen = new Set();
   const datePattern = /(?:^|\s)(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?=\s|$)/;
-  const outgoingPattern = /โอนออก|จ่าย|ถอน|ชำระ|ตัดบัญชี|ค่าธรรมเนียม|debit|withdraw|transfer\s*out|payment|fee/i;
-  const incomingPattern = /โอนเข้า|ฝาก|รับโอน|credit|deposit|transfer\s*in/i;
+  // Check incoming first because “รับโอนเงิน” also contains the generic “โอนเงิน” wording.
+  const incomingPattern = /รับโอน|โอนเข้า|ฝากเงิน|ฝาก|เงินเข้า|credit|deposit|transfer\s*in/i;
+  const outgoingPattern = /โอนไป|โอนเงิน|โอนออก|ถอนเงิน|ถอน|ชำระเงิน|ชำระ|จ่าย|เงินออก|ตัดบัญชี|ค่าธรรมเนียม|debit|withdraw|transfer\s*out|payment|fee/i;
 
   for (const rawLine of normalizedText.split(/\r?\n/)) {
     const line = rawLine.trim();
