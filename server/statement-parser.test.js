@@ -56,3 +56,30 @@ test('does not auto-match ambiguous amounts or bills without slips', () => {
   assert.equal(ambiguous[0].match.status, 'ambiguous');
   assert.equal(noSlip[0].match, null);
 });
+
+test('classifies KBank incoming transfers as inflow', () => {
+  const rows = parseStatementTransactions(
+    '04-10-26 10:50 รับโอนเงิน 989,216.90 1,001,297.96 K BIZ จาก X5976 บริษัท ตัวอย่าง'
+  );
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].direction, 'inflow');
+  assert.equal(rows[0].amount, 989216.90);
+  assert.equal(rows[0].date, '2026-10-04');
+});
+
+test('classifies KBank transfer-to and payment rows as outflow', () => {
+  const rows = parseStatementTransactions([
+    '04-10-26 12:43 โอนเงิน 50,000.00 951,297.96 K BIZ โอนไป BBL',
+    '11-10-26 15:43 ชำระเงิน 3,500.00 819,335.96 K BIZ กรมสรรพากร'
+  ].join('\\n'));
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => row.direction), ['outflow', 'outflow']);
+  assert.deepEqual(rows.map(row => row.amount), [50000, 3500]);
+});
+
+test('incoming wording takes precedence over generic transfer wording', () => {
+  const rows = parseStatementTransactions(
+    '03-11-26 11:20 รับโอนเงิน 971,962.62 1,186,431.67 K BIZ'
+  );
+  assert.equal(rows[0].direction, 'inflow');
+});
