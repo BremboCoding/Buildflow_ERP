@@ -45,10 +45,10 @@ export function parseStatementTransactions(text) {
     if (!date || amounts.length === 0) continue;
 
     const amount = amounts[0];
-    const direction = outgoingPattern.test(detail)
-      ? 'outflow'
-      : incomingPattern.test(detail)
-        ? 'inflow'
+    const direction = incomingPattern.test(detail)
+      ? 'inflow'
+      : outgoingPattern.test(detail)
+        ? 'outflow'
         : 'unknown';
     const key = `${date}:${amount}:${detail}`;
     if (seen.has(key)) continue;
