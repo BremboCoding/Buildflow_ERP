@@ -39,6 +39,21 @@ export default function FinancialManagement({ notify, billSyncStatus, billSyncEr
       unmatched: transactions.filter(item => item.direction === 'outflow' && !item.match).length
     };
   }, [statements]);
+  const statementFlow = useMemo(() => {
+    const transactions = statements.flatMap(statement => statement.transactions);
+    const incoming = transactions.filter(item => item.direction === 'inflow');
+    const outgoing = transactions.filter(item => item.direction === 'outflow');
+    const inflow = incoming.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    const outflow = outgoing.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    return {
+      inflow,
+      outflow,
+      net: inflow - outflow,
+      inflowCount: incoming.length,
+      outflowCount: outgoing.length,
+      unknownCount: transactions.filter(item => item.direction === 'unknown').length
+    };
+  }, [statements]);
 
   const loadStatements = async () => {
     setError('');
@@ -291,6 +306,12 @@ export default function FinancialManagement({ notify, billSyncStatus, billSyncEr
       <div><small>รายการที่แยกได้</small><strong>{totals.transactions}</strong></div>
       <div><small>จับคู่สลิปแล้ว</small><strong className="matched-value">{totals.matched}</strong></div>
       <div><small>รายการจ่ายที่ยังไม่จับคู่</small><strong className="unmatched-value">{totals.unmatched}</strong></div>
+    </div>
+    <div className="finance-stats">
+      <div><small>เงินรับเข้า</small><strong className="matched-value">฿{formatMoney(statementFlow.inflow)}</strong><small>{statementFlow.inflowCount} รายการ</small></div>
+      <div><small>เงินโอนออก / จ่ายออก</small><strong className="unmatched-value">฿{formatMoney(statementFlow.outflow)}</strong><small>{statementFlow.outflowCount} รายการ</small></div>
+      <div><small>Net Cash Flow</small><strong className={statementFlow.net >= 0 ? 'matched-value' : 'unmatched-value'}>{statementFlow.net < 0 ? '-' : ''}฿{formatMoney(Math.abs(statementFlow.net))}</strong><small>รับเข้า - จ่ายออก</small></div>
+      <div><small>ไม่ทราบประเภทรายการ</small><strong>{statementFlow.unknownCount}</strong><small>ต้องตรวจสอบ</small></div>
     </div>
     {isLoading ? <div className="finance-loading"><LoaderCircle className="spin" size={20}/> กำลังโหลดข้อมูล...</div>
       : statements.length === 0 ? <div className="finance-empty"><div className="empty-icon"><FileText size={26}/></div><h3>ยังไม่มี Statement</h3><p>เพิ่ม PDF Statement เพื่อเริ่มแยกรายการและกระทบยอดกับสลิป</p></div>
